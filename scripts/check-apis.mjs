@@ -25,7 +25,7 @@ function readArg(name, fallback = '') {
 
 const BASE_URL = readArg(
   'base-url',
-  process.env.API_BASE_URL || 'https://instance-20260808-1016.tail4096b.ts.net'
+  process.env.API_BASE_URL || 'https://instance-20260808-1016.tail4096b.ts.net:8443'
 ).replace(/\/+$/, '');
 const SITE_URL = readArg('site', process.env.SITE_URL || 'https://teacherreader.vercel.app').replace(
   /\/+$/,

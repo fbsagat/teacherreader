@@ -69,7 +69,7 @@ ShadowReader / Teacher Reader: bilingual EN→PT-BR reading + shadowing app. Rea
 
 - Frontend: Vercel project `fbsagats-projects/teacherreader` → https://teacherreader.vercel.app. `VITE_API_BASE_URL` is a build-time env var; changing it requires a redeploy **and** updating the `connect-src` host in the `vercel.json` CSP.
 - `vercel.json` has no `/api/*` rewrite: without `VITE_API_BASE_URL` the browser calls the Vercel domain and gets a 404. `vercel.json` also proxies `/__/auth/*` and `/__/firebase/*` to Firebase for the first-party login.
-- Backend: VPS `memetrigger-vps` (Tailscale), `/opt/teacherreader`, container `teacherreader-api`, loopback `127.0.0.1:3110`, public via Tailscale Funnel `https://instance-20260808-1016.tail4096b.ts.net`.
+- Backend: VPS `memetrigger-vps` (Tailscale), `/opt/teacherreader`, container `teacherreader-api`, loopback `127.0.0.1:3110`, public via Tailscale Funnel `https://instance-20260808-1016.tail4096b.ts.net:8443`.
 - The VPS is shared with MemeTrigger. Never touch `/opt/MemeTrigger`, its nginx, ports 80/443, or its containers. This deployment must stay isolated in `/opt/teacherreader` using Funnel.
 - Backend secrets live in `/opt/teacherreader/.env` (mode `600`): `GEMINI_API_KEY`, `CORS_ORIGINS`, `API_ONLY=true`. Do not set `PORT` there (compose fixes 3000) and do not add localhost to production `CORS_ORIGINS`.
 - Deploys are automatic on push to `main`: Vercel builds the frontend from Git, and the VPS runs `teacherreader-deploy.timer` (60 s) → `/usr/local/bin/teacherreader-deploy` → `scripts/vps-deploy.sh`, which fetches `origin/main`, rebuilds and rolls back if the healthcheck fails. `/opt/teacherreader` is a git checkout; `.env` stays untracked because it is gitignored.

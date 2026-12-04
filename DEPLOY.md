@@ -5,7 +5,7 @@ Topologia em produção:
 | Parte | Onde | URL |
 |---|---|---|
 | Frontend React/Vite | Vercel, projeto `fbsagats-projects/teacherreader` | https://teacherreader.vercel.app |
-| API Express | VPS, container Docker `teacherreader-api` | https://instance-20260808-1016.tail4096b.ts.net |
+| API Express | VPS, container Docker `teacherreader-api` | https://instance-20260808-1016.tail4096b.ts.net:8443 |
 | Dados do usuário | Navegador (IndexedDB/localStorage) + Google Drive opcional | — |
 
 O backend roda isolado em `/opt/teacherreader`, escutando apenas em `127.0.0.1:3110`. A exposição pública é feita por **Tailscale Funnel**, sem usar as portas 80/443, o nginx ou os containers do MemeTrigger.
@@ -44,7 +44,7 @@ API_ONLY=true
 Frontend na Vercel (Production e Preview):
 
 ```dotenv
-VITE_API_BASE_URL=https://instance-20260808-1016.tail4096b.ts.net
+VITE_API_BASE_URL=https://instance-20260808-1016.tail4096b.ts.net:8443
 ```
 
 É uma variável de **build**: depois de alterá-la, é preciso fazer um novo deploy. O `connect-src` do CSP em `vercel.json` fixa esse mesmo host; trocar a URL exige editar o CSP e redeployar.
@@ -152,7 +152,7 @@ sudo docker compose -f docker-compose.vps.yml up -d --force-recreate teacherread
 ## Verificar
 
 ```bash
-curl -s https://instance-20260808-1016.tail4096b.ts.net/api/voice-hub/status
+curl -s https://instance-20260808-1016.tail4096b.ts.net:8443/api/voice-hub/status
 # {"providers":{"gemini":true,"googleStream":true}}
 
 ssh memetrigger-vps "sudo docker ps --filter name=teacherreader-api"
@@ -166,7 +166,7 @@ Teste de CORS (deve devolver `204` e `Access-Control-Allow-Origin`):
 curl -i -X OPTIONS \
   -H "Origin: https://teacherreader.vercel.app" \
   -H "Access-Control-Request-Method: POST" \
-  https://instance-20260808-1016.tail4096b.ts.net/api/voice-hub/tts
+  https://instance-20260808-1016.tail4096b.ts.net:8443/api/voice-hub/tts
 ```
 
 ### Diagnóstico automatizado (`scripts/check-apis.mjs`)
