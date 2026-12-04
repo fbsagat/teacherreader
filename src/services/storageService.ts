@@ -58,6 +58,7 @@ export async function saveBookToDB(book: Book): Promise<boolean> {
       id: book.id,
       title: book.title,
       author: book.author || 'Upload do Usuário',
+      ...(book.sourceUrl ? { sourceUrl: book.sourceUrl } : {}),
       totalSentences: book.sentences.length,
       currentIndex: curIdx,
       lastRead: new Date().toISOString(),

@@ -34,6 +34,7 @@ const SITE_URL = readArg('site', process.env.SITE_URL || 'https://teacherreader.
 const ALLOWED_ORIGIN = readArg('origin', 'https://teacherreader.vercel.app');
 const WITH_TTS = args.includes('--with-tts');
 const STT_FILE = readArg('stt-file', '');
+const YOUTUBE_URL = readArg('youtube', '');
 const TIMEOUT_MS = Number(readArg('timeout', '30000')) || 30_000;
 
 if (args.includes('--help') || args.includes('-h')) {
@@ -46,6 +47,7 @@ if (args.includes('--help') || args.includes('-h')) {
       '  --origin=<url>     origem usada no teste de CORS',
       '  --with-tts         testa POST /api/voice-hub/tts (gasta cota)',
       '  --stt-file=<path>  testa POST /api/voice-hub/stt com um áudio real',
+      '  --youtube=<url>    testa POST /api/youtube/transcript (gasta cota do provedor)',
       '  --timeout=<ms>     timeout por requisição (padrão: 30000)',
       '',
       'Sem flags, só rodam os checks gratuitos (status, CORS, tradução, dicionário).'
@@ -283,11 +285,37 @@ async function checkSttFile(filePath) {
   }
 }
 
+async function checkYoutubeTranscript() {
+  try {
+    const { res, ms } = await timedFetch(`${BASE_URL}/api/youtube/transcript`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN },
+      body: JSON.stringify({ url: YOUTUBE_URL })
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      record(
+        res.status === 503 ? 'warn' : false,
+        'YouTube legenda',
+        `HTTP ${res.status} em ${ms}ms · ${data?.error || ''}`
+      );
+      return;
+    }
+    const text = String(data?.text || '').trim();
+    record(
+      Boolean(text),
+      'YouTube legenda',
+      `${data?.title || data?.videoId || 'ok'} · ${text.length} chars · ${ms}ms${data?.cached ? ' · cache' : ''}`
+    );
+  } catch (error) {
+    record(false, 'YouTube legenda', error?.message || String(error));
+  }
+}
+
 console.log(`API:  ${BASE_URL}`);
 console.log(`Site: ${SITE_URL}`);
 console.log(
-  `Modo: ${WITH_TTS ? 'com TTS' : 'sem TTS'}${STT_FILE ? ' · com STT real' : ''}` +
-    `${args.includes('--quiet') ? '' : ''}\n`
+  `Modo: ${WITH_TTS ? 'com TTS' : 'sem TTS'}${STT_FILE ? ' · com STT real' : ''}${YOUTUBE_URL ? ' · com YouTube' : ''}\n`
 );
 
 await checkApiStatus();
@@ -299,6 +327,7 @@ await checkSiteAuthProxy();
 await checkSttValidation();
 if (WITH_TTS) await checkTts();
 if (STT_FILE) await checkSttFile(STT_FILE);
+if (YOUTUBE_URL) await checkYoutubeTranscript();
 
 const failures = results.filter(r => r.ok === false);
 const warnings = results.filter(r => r.ok === 'warn');

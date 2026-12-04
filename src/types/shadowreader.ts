@@ -29,6 +29,7 @@ export interface Book {
   id: string;
   title: string;
   author: string;
+  sourceUrl?: string;
   sentences: Sentence[];
   cefrLevel?: CefrLevel;
   difficultyLabel?: BookDifficultyLabel;

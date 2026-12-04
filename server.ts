@@ -9,6 +9,14 @@ import {
   splitTextIntoTtsChunks,
   type TtsAudioChunkPayload
 } from './src/utils/ttsPlayback.ts';
+import {
+  buildYouTubeWatchUrl,
+  capTranscriptText,
+  normalizeTranscriptSegments,
+  parseYouTubeVideoId,
+  YOUTUBE_MAX_SOURCE_SENTENCES,
+  YOUTUBE_MAX_TRANSCRIPT_CHARS
+} from './src/utils/youtubeTranscript.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,6 +31,7 @@ const MAX_STT_AUDIO_BYTES = 6 * 1024 * 1024;
 const STT_BODY_LIMIT = '9mb';
 const TTS_BODY_LIMIT = '64kb';
 const JSON_BODY_LIMIT = '1mb';
+const YOUTUBE_BODY_LIMIT = '4kb';
 const MAX_TARGET_SENTENCE_CHARS = 500;
 
 // O cliente desiste em 6,5–14,5 s; o servidor precisa parar antes disso.
@@ -30,6 +39,7 @@ const TTS_DEADLINE_MS = 13_000;
 // O coach multimodal (JSON de pronúncia) é bem mais lento que a transcrição
 // simples; o cliente aborta em 13 s, então o servidor fica abaixo disso.
 const STT_DEADLINE_MS = 12_000;
+const YOUTUBE_DEADLINE_MS = 12_000;
 const GEMINI_QUEUE_LIMIT = 4;
 const GEMINI_QUEUE_MAX_WAITERS = 32;
 
@@ -766,7 +776,7 @@ function sendApiError(
  * diferentes para quem pediu áudio (TTS) e para quem pediu avaliação de fala.
  */
 const ROUTE_ERROR_MESSAGES: Record<
-  'tts' | 'stt',
+  'tts' | 'stt' | 'youtube',
   { timeout: string; quota: string; unavailable: string; busy: string }
 > = {
   tts: {
@@ -780,6 +790,12 @@ const ROUTE_ERROR_MESSAGES: Record<
     quota: 'Cota da avaliação de fala esgotada. Aguarde e tente novamente.',
     unavailable: 'Avaliação de fala indisponível no momento. Tente novamente em instantes.',
     busy: 'Avaliação de fala ocupada no momento. Tente novamente em instantes.'
+  },
+  youtube: {
+    timeout: 'Tempo esgotado ao buscar a legenda. Tente novamente.',
+    quota: 'Cota do serviço de legendas esgotada. Cole o texto manualmente.',
+    unavailable: 'Importação de legenda do YouTube indisponível no momento. Cole o texto manualmente.',
+    busy: 'Serviço de legendas ocupado no momento. Tente novamente em instantes.'
   }
 };
 
@@ -789,7 +805,7 @@ const ROUTE_ERROR_MESSAGES: Record<
  */
 function resolveRouteError(
   error: any,
-  scope: 'tts' | 'stt' = 'tts'
+  scope: 'tts' | 'stt' | 'youtube' = 'tts'
 ): {
   status: number;
   retryAfterSec?: number;
@@ -860,7 +876,11 @@ function resolveRouteError(
   };
 }
 
-function handleRouteFailure(scope: 'tts' | 'stt', error: unknown, res: express.Response) {
+function handleRouteFailure(
+  scope: 'tts' | 'stt' | 'youtube',
+  error: unknown,
+  res: express.Response
+) {
   const info = resolveRouteError(error, scope);
   if (scope === 'stt' && info.status >= 429) {
     noteSttOutcome('error');
@@ -1004,6 +1024,90 @@ const STT_COACH_MODEL = 'gemini-3.8-flash';
 // Reserva da transcrição simples, quando o modelo dedicado volta vazio.
 const STT_TRANSCRIBE_FALLBACK_MODEL = 'gemini-3.8-flash';
 
+const YOUTUBE_TRANSCRIPT_API_KEY = (process.env.YOUTUBE_TRANSCRIPT_API_KEY || '').trim();
+const YOUTUBE_TRANSCRIPT_DAILY_LIMIT = Math.max(
+  1,
+  Number(process.env.YOUTUBE_TRANSCRIPT_DAILY_LIMIT || '5') || 5
+);
+const YOUTUBE_TRANSCRIPT_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const YOUTUBE_TRANSCRIPT_CACHE_MAX = 50;
+
+interface YouTubeTranscriptCacheEntry {
+  expiresAt: number;
+  value: any;
+}
+
+const youtubeTranscriptCache = new Map<string, YouTubeTranscriptCacheEntry>();
+let youtubeTranscriptDailyCount = 0;
+let youtubeTranscriptDailyResetAt = 0;
+
+function getYoutubeTranscriptCache(videoId: string): any | null {
+  const entry = youtubeTranscriptCache.get(videoId);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    youtubeTranscriptCache.delete(videoId);
+    return null;
+  }
+  // LRU aproximado: reinserir move para o fim.
+  youtubeTranscriptCache.delete(videoId);
+  youtubeTranscriptCache.set(videoId, entry);
+  return entry.value;
+}
+
+function setYoutubeTranscriptCache(videoId: string, value: any): void {
+  youtubeTranscriptCache.delete(videoId);
+  youtubeTranscriptCache.set(videoId, {
+    value,
+    expiresAt: Date.now() + YOUTUBE_TRANSCRIPT_CACHE_TTL_MS
+  });
+  while (youtubeTranscriptCache.size > YOUTUBE_TRANSCRIPT_CACHE_MAX) {
+    const oldest = youtubeTranscriptCache.keys().next().value;
+    if (!oldest) break;
+    youtubeTranscriptCache.delete(oldest);
+  }
+}
+
+function getYoutubeTranscriptDailyStatus(): { ok: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  if (now >= youtubeTranscriptDailyResetAt) {
+    const next = new Date();
+    next.setHours(24, 0, 0, 0);
+    youtubeTranscriptDailyResetAt = next.getTime();
+    youtubeTranscriptDailyCount = 0;
+  }
+  if (youtubeTranscriptDailyCount >= YOUTUBE_TRANSCRIPT_DAILY_LIMIT) {
+    return {
+      ok: false,
+      retryAfterSec: Math.max(1, Math.ceil((youtubeTranscriptDailyResetAt - now) / 1000))
+    };
+  }
+  return { ok: true, retryAfterSec: 0 };
+}
+
+function commitYoutubeTranscriptDailySlot(): void {
+  getYoutubeTranscriptDailyStatus();
+  youtubeTranscriptDailyCount += 1;
+}
+
+async function fetchYouTubeOEmbed(
+  videoId: string,
+  signal: AbortSignal
+): Promise<{ title: string; author: string } | null> {
+  try {
+    const watchUrl = buildYouTubeWatchUrl(videoId);
+    const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`;
+    const res = await fetch(oembedUrl, { signal, headers: { Accept: 'application/json' } });
+    if (!res.ok) return null;
+    const data: any = await res.json().catch(() => null);
+    const title = typeof data?.title === 'string' ? data.title.trim() : '';
+    const author = typeof data?.author_name === 'string' ? data.author_name.trim() : '';
+    if (!title && !author) return null;
+    return { title, author };
+  } catch {
+    return null;
+  }
+}
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
@@ -1045,10 +1149,16 @@ async function startServer() {
 
   const ttsRateLimit = createRateLimiter(30, 60_000);
   const sttRateLimit = createRateLimiter(20, 60_000);
+  const youtubeTranscriptRateLimit = createRateLimiter(15, 60_000);
 
   // Limitador antes do body parser: um flood é recusado sem bufferizar MBs.
   app.use('/api/voice-hub/tts', ttsRateLimit, express.json({ limit: TTS_BODY_LIMIT }));
   app.use('/api/voice-hub/stt', sttRateLimit, express.json({ limit: STT_BODY_LIMIT }));
+  app.use(
+    '/api/youtube/transcript',
+    youtubeTranscriptRateLimit,
+    express.json({ limit: YOUTUBE_BODY_LIMIT })
+  );
   app.use(express.json({ limit: JSON_BODY_LIMIT }));
 
   // 1. Provider Status Endpoint
@@ -1403,7 +1513,154 @@ async function startServer() {
     }
   });
 
-  // 4. Erros de API sempre em JSON (o cliente espera JSON, não HTML do Express)
+  // 4. YouTube transcript import (legend subtitle -> text for study)
+  app.post('/api/youtube/transcript', async (req, res) => {
+    const deadline = createRequestDeadline(res, YOUTUBE_DEADLINE_MS);
+    try {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrl || rawUrl.length > 2000) {
+        throw new RouteError(
+          400,
+          'Link do YouTube inválido. Cole uma URL de vídeo (youtube.com/watch?v=... ou youtu.be/...).'
+        );
+      }
+
+      const videoId = parseYouTubeVideoId(rawUrl);
+      if (!videoId) {
+        throw new RouteError(
+          400,
+          'Link do YouTube inválido. Cole uma URL de vídeo (youtube.com/watch?v=... ou youtu.be/...).'
+        );
+      }
+
+      const cached = getYoutubeTranscriptCache(videoId);
+      if (cached) {
+        res.json({ ...cached, cached: true });
+        return;
+      }
+
+      if (!YOUTUBE_TRANSCRIPT_API_KEY) {
+        throw new RouteError(
+          503,
+          'Importação de legenda do YouTube indisponível no momento. Cole o texto manualmente.',
+          60
+        );
+      }
+
+      const daily = getYoutubeTranscriptDailyStatus();
+      if (!daily.ok) {
+        throw new RouteError(
+          429,
+          'Limite diário de legendas atingido. Tente novamente amanhã ou cole o texto manualmente.',
+          daily.retryAfterSec
+        );
+      }
+
+      const signal = deadline.signal;
+      const transcriptUrl = `https://api.supadata.ai/v1/transcript?url=${encodeURIComponent(
+        buildYouTubeWatchUrl(videoId)
+      )}&lang=en&mode=native`;
+
+      const transcriptRes = await fetch(transcriptUrl, {
+        signal,
+        headers: {
+          Accept: 'application/json',
+          'x-api-key': YOUTUBE_TRANSCRIPT_API_KEY
+        }
+      });
+
+      if (transcriptRes.status === 202) {
+        throw new RouteError(
+          422,
+          'Esta legenda precisa de processamento assíncrono. Por enquanto, cole a transcrição manualmente.',
+          30
+        );
+      }
+
+      if (transcriptRes.status === 404 || transcriptRes.status === 422) {
+        throw new RouteError(
+          422,
+          'Este vídeo não tem legenda em inglês. Abra no YouTube → ⋯ → Mostrar transcrição e cole o texto.'
+        );
+      }
+
+      if (transcriptRes.status === 429 || transcriptRes.status === 402) {
+        throw new RouteError(
+          429,
+          'Cota do serviço de legendas esgotada. Cole o texto manualmente.',
+          60
+        );
+      }
+
+      if (transcriptRes.status === 401 || transcriptRes.status === 403) {
+        console.warn(`[youtube] provedor de legenda retornou ${transcriptRes.status} para ${videoId}.`);
+        throw new RouteError(
+          503,
+          'Importação de legenda do YouTube indisponível no momento. Cole o texto manualmente.',
+          60
+        );
+      }
+
+      if (!transcriptRes.ok) {
+        console.warn(`[youtube] falha ao buscar legenda (${transcriptRes.status}) para ${videoId}.`);
+        throw new RouteError(
+          503,
+          'Não foi possível buscar a legenda deste vídeo agora. Tente novamente ou cole o texto manualmente.',
+          15
+        );
+      }
+
+      const transcriptData: any = await transcriptRes.json().catch(() => null);
+      const content = transcriptData?.content;
+      const segments = Array.isArray(content)
+        ? content
+        : typeof content === 'string'
+          ? [{ text: content }]
+          : [];
+      const normalizedText = normalizeTranscriptSegments(segments);
+      const capped = capTranscriptText(normalizedText, YOUTUBE_MAX_TRANSCRIPT_CHARS);
+
+      if (!capped.text) {
+        throw new RouteError(
+          422,
+          'Este vídeo não tem legenda em inglês utilizável. Abra no YouTube → ⋯ → Mostrar transcrição e cole o texto.'
+        );
+      }
+
+      // Cap de segurança por quantidade de frases (evita livros enormes).
+      let text = capped.text;
+      let truncated = capped.truncated;
+      const sentenceCount = text.split(/[.!?]+(?:\s|$)/).filter(Boolean).length;
+      if (sentenceCount > YOUTUBE_MAX_SOURCE_SENTENCES) {
+        const hardCap = capTranscriptText(text, Math.min(text.length, 80_000));
+        text = hardCap.text;
+        truncated = true;
+      }
+
+      const meta = await fetchYouTubeOEmbed(videoId, signal);
+      const response = {
+        videoId,
+        title: meta?.title || `YouTube ${videoId}`,
+        author: meta?.author || 'YouTube',
+        sourceUrl: buildYouTubeWatchUrl(videoId),
+        language: String(transcriptData?.lang || 'en'),
+        isAutoGenerated: false,
+        text,
+        truncated,
+        cached: false
+      };
+
+      commitYoutubeTranscriptDailySlot();
+      setYoutubeTranscriptCache(videoId, response);
+      res.json(response);
+    } catch (error) {
+      handleRouteFailure('youtube', error, res);
+    } finally {
+      deadline.dispose();
+    }
+  });
+
+  // 5. Erros de API sempre em JSON (o cliente espera JSON, não HTML do Express)
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'Rota de API não encontrada.' });
   });

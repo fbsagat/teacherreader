@@ -15,6 +15,8 @@ O backend roda isolado em `/opt/teacherreader`, escutando apenas em `127.0.0.1:3
 | Variável | Onde é lida | Para que serve |
 |---|---|---|
 | `GEMINI_API_KEY` | Servidor (dotenv) | TTS/STT e avaliação de pronúncia |
+| `YOUTUBE_TRANSCRIPT_API_KEY` | Servidor (dotenv) | Importação de legenda do YouTube via Supadata |
+| `YOUTUBE_TRANSCRIPT_DAILY_LIMIT` | Servidor (dotenv) | Limite diário global de importações de legenda (padrão: 5) |
 | `CORS_ORIGINS` | Servidor (dotenv) | Origens do navegador autorizadas (aceita `*` por origem) |
 | `API_ONLY` | Servidor (dotenv) | `true` = só API (sem Vite/`dist/`) |
 | `PORT` | Servidor (dotenv) | Porta local; na VPS o compose fixa 3000 (publicado em `127.0.0.1:3110`) |
@@ -26,6 +28,8 @@ Backend em `/opt/teacherreader/.env` (permissão `600`):
 
 ```dotenv
 GEMINI_API_KEY=...
+YOUTUBE_TRANSCRIPT_API_KEY=...
+YOUTUBE_TRANSCRIPT_DAILY_LIMIT=5
 CORS_ORIGINS=https://teacherreader.vercel.app,https://teacherreader-*-fbsagats-projects.vercel.app
 API_ONLY=true
 ```
@@ -35,6 +39,7 @@ API_ONLY=true
 - **Não inclua `http://localhost:3000` no `CORS_ORIGINS` de produção**; localhost já funciona sem CORS no dev (mesma origem).
 - `CORS_ORIGINS` aceita `*` por origem. Restrinja os previews ao time (`teacherreader-*-fbsagats-projects.vercel.app`): `teacherreader-*.vercel.app` também casaria com um domínio de terceiro chamado `teacherreader-qualquercoisa.vercel.app`, que poderia gastar sua cota do Gemini.
 - A chave Gemini nunca vai para a Vercel nem para o bundle do frontend.
+- `YOUTUBE_TRANSCRIPT_API_KEY` é opcional: sem ela, o endpoint de legenda responde 503 amigável e a UI orienta colar a transcrição manualmente. A cota grátis da Supadata é 100 req/mês; `YOUTUBE_TRANSCRIPT_DAILY_LIMIT` protege a chave de gasto acidental.
 
 Frontend na Vercel (Production e Preview):
 
